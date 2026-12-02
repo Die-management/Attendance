@@ -1146,6 +1146,9 @@
 
         let html5QrcodeScanner = null;
         let isScannerRunning = false;
+        // Prevent the camera decoder from processing the same badge on every video frame.
+        const recentCameraDecodeTimes = new Map();
+        const CAMERA_DECODE_GUARD_MS = 1400;
         let selectedWorkerForMod = null;
         let selectedWorkerForEdit = null;
 
@@ -1245,15 +1248,17 @@
             document.getElementById('historyFilterDate').value = todayStr;
 
             const barcodeInput = document.getElementById('barcodeInput');
-            barcodeInput.addEventListener('keypress', (e) => {
-                getAudioContext(); 
+            barcodeInput.addEventListener('keydown', (e) => {
                 if (e.key === 'Enter') {
                     e.preventDefault();
+                    getAudioContext();
                     const code = barcodeInput.value.trim();
                     if (code) {
                         processBarcodeScan(code);
                         barcodeInput.value = '';
                     }
+                    // Keep the USB/Bluetooth barcode workflow ready for the next badge.
+                    requestAnimationFrame(() => barcodeInput.focus());
                 }
             });
 
@@ -1601,118 +1606,151 @@
             return getShiftContext(punchIn).key;
         }
 
-        // --- Core Punch & Cooldown Scan Logic with one attendance cycle per shift ---
-        function processBarcodeScan(barcodeId) {
-            const cleanId = barcodeId.trim();
+        // --- Core Punch & Cross-Device Cooldown Logic ---
+        // The cooldown is checked and written in one Firestore transaction so every
+        // device/user observes the same last punch and simultaneous scans cannot bypass it.
+        async function processBarcodeScan(barcodeId) {
+            const cleanId = String(barcodeId || '').trim();
             if (!cleanId) return;
 
-            let worker = workersDirectory[cleanId];
+            const worker = workersDirectory[cleanId];
             if (!worker) {
                 triggerScanFeedback(true);
-                showToast(`Worker ID "${cleanId}" is not registered in Master Directory & Badges!`, "⚠️");
-                showAlert(`❌ Scan blocked: Worker ID <strong>${escapeHtml(cleanId)}</strong> is not registered. Please register the worker first.`, "warning");
+                showToast(`Worker ID "${cleanId}" is not registered in Master Directory & Badges!`, '⚠️');
+                showAlert(`❌ Scan blocked: Worker ID <strong>${escapeHtml(cleanId)}</strong> is not registered. Please register the worker first.`, 'warning');
                 return;
             }
-
-            const shiftContext = getShiftContext(new Date());
-
-            // Block an abandoned earlier-shift punch, but allow the OUT scan for
-            // the current overnight shift even when its calendar date has changed.
-            const openPreviousLog = attendanceLogs.find(l =>
-                l.workerId === cleanId && l.status === 'IN' &&
-                l.date < getTodayDateString() && getLogShiftKey(l) !== shiftContext.key
-            );
-            if (openPreviousLog) {
+            if (!cloudSyncReady) {
                 triggerScanFeedback(true);
-                calculateLogHours(openPreviousLog);
-                const workingTimeFormatted = formatMinutesToHHMM(openPreviousLog.totalMinutes);
-                
-                // Show pop-up warning alert and toast
-                showToast(`Scan blocked: Worker has not punched out since ${openPreviousLog.date}!`, "⚠️");
-                showAlert(`🛑 <strong>Scan Blocked:</strong> ${escapeHtml(worker.name)} (${escapeHtml(cleanId)}) punched in on <strong>${openPreviousLog.date} at ${openPreviousLog.inTime}</strong> and has not punched out yet. 
-                           <br>⏱️ <strong>Active Working Hours Accumulated:</strong> <span class="text-purple-700 font-bold">${workingTimeFormatted}</span> 
-                           <br><em>Please punch out the worker from yesterday's log before checking them in today.</em>`, "warning");
+                showToast('Attendance database is still syncing. Please scan again in a moment.', '⚠️');
                 return;
             }
 
             const now = Date.now();
-            const shiftLogIndex = attendanceLogs.findIndex(l =>
-                l.workerId === cleanId && getLogShiftKey(l) === shiftContext.key
-            );
-
-            // Once OUT is recorded, this worker cannot start another attendance cycle
-            // until the next shift, even if the 5-minute duplicate-scan window has passed.
-            if (shiftLogIndex !== -1 && attendanceLogs[shiftLogIndex].outTime) {
-                triggerScanFeedback(true);
-                const completedLog = attendanceLogs[shiftLogIndex];
-                showAlert(`🛑 <strong>Shift punch already completed:</strong> ${escapeHtml(worker.name)} has punched IN at ${escapeHtml(completedLog.inTime)} and OUT at ${escapeHtml(completedLog.outTime)} in this shift. Another IN is not allowed until the next shift.`, 'warning');
-                showToast('Worker has already completed attendance for this shift.', '⚠️');
-                return;
-            }
-
-            if (lastScanTimes[cleanId]) {
-                const elapsed = now - lastScanTimes[cleanId];
-                if (elapsed < SCAN_COOLDOWN_MS) {
-                    const remainingSecs = Math.ceil((SCAN_COOLDOWN_MS - elapsed) / 1000);
-                    const remainingMins = Math.ceil(remainingSecs / 60);
-
-                    triggerScanFeedback(true);
-                    showAlert(`⚠️ Duplicate scan ignored! Please wait ~${remainingMins} min(s) before scanning worker <strong>${escapeHtml(cleanId)}</strong> again.`, 'warning');
-                    return;
-                }
-            }
-
-            lastScanTimes[cleanId] = now;
-            triggerScanFeedback(false);
-
-            const assignedLocker = getLockerById(worker.lockerId);
-            const lockerTag = assignedLocker ? ` • <span class="bg-indigo-700 text-white px-1.5 py-0.5 rounded font-mono">🔐 Locker: ${escapeHtml(assignedLocker.no)}</span>` : '';
-
+            const nowDate = new Date(now);
+            const shiftContext = getShiftContext(nowDate);
             const todayStr = getTodayDateString();
             const currentTime = getCurrentTimeString();
-            let logIndex = shiftLogIndex;
+            const attendanceRef = db.collection('attendanceApp').doc('attendanceLogs');
 
-            if (logIndex === -1) {
-                const newLog = {
-                    id: 'log_' + Date.now() + '_' + Math.random().toString(36).slice(2, 9),
-                    workerId: worker.id,
-                    name: worker.name,
-                    dept: worker.dept || 'General',
-                    type: worker.type || 'Regular',
-                    agency: worker.agency || '',
-                    date: todayStr,
-                    shiftNo: shiftContext.shiftNo,
-                    shiftKey: shiftContext.key,
-                    inTime: currentTime,
-                    outDate: '',
-                    outTime: '',
-                    totalMinutes: 0,
-                    otMinutes: 0,
-                    loggedBy: currentUser ? currentUser.name : 'System',
-                    status: 'IN'
-                };
-                attendanceLogs.unshift(newLog);
-                showAlert(`✅ IN Punch logged for <strong>${escapeHtml(worker.name)}</strong> at ${currentTime}${lockerTag}`, 'success');
-            } else {
-                let log = attendanceLogs[logIndex];
-                if (!log.outTime) {
+            try {
+                const result = await db.runTransaction(async transaction => {
+                    const snap = await transaction.get(attendanceRef);
+                    const logs = snap.exists && snap.data() && Array.isArray(snap.data().data)
+                        ? snap.data().data.map(item => ({ ...item })) : [];
+
+                    // Resolve the last punch timestamp from the explicit field, or
+                    // fall back to legacy IN/OUT date-time fields for older records.
+                    const getLastPunchAt = log => {
+                        if (Number.isFinite(Number(log.lastScanAt)) && Number(log.lastScanAt) > 0) return Number(log.lastScanAt);
+                        const date = log.outTime ? (log.outDate || log.date) : log.date;
+                        const time = log.outTime || log.inTime;
+                        const parsed = date && time ? new Date(`${date}T${time}`).getTime() : 0;
+                        return Number.isFinite(parsed) ? parsed : 0;
+                    };
+
+                    const workerLogs = logs.filter(log => String(log.workerId) === String(cleanId));
+                    const latestWorkerLog = workerLogs.reduce((latest, log) =>
+                        !latest || getLastPunchAt(log) > getLastPunchAt(latest) ? log : latest, null);
+
+                    // Apply the five-minute rule globally across shifts and devices.
+                    if (latestWorkerLog) {
+                        const elapsed = now - getLastPunchAt(latestWorkerLog);
+                        if (elapsed >= 0 && elapsed < SCAN_COOLDOWN_MS) {
+                            return { blocked: 'cooldown', remainingMs: SCAN_COOLDOWN_MS - elapsed };
+                        }
+                    }
+
+                    const openPreviousLog = logs.find(log =>
+                        String(log.workerId) === String(cleanId) && log.status === 'IN' &&
+                        log.date < todayStr && getLogShiftKey(log) !== shiftContext.key
+                    );
+                    if (openPreviousLog) return { blocked: 'previous-open', log: openPreviousLog };
+
+                    const shiftLogIndex = logs.findIndex(log =>
+                        String(log.workerId) === String(cleanId) && getLogShiftKey(log) === shiftContext.key
+                    );
+                    if (shiftLogIndex !== -1 && logs[shiftLogIndex].outTime) {
+                        return { blocked: 'completed', log: logs[shiftLogIndex] };
+                    }
+
+                    if (shiftLogIndex === -1) {
+                        const newLog = {
+                            id: 'log_' + now + '_' + Math.random().toString(36).slice(2, 9),
+                            workerId: worker.id,
+                            name: worker.name,
+                            dept: worker.dept || 'General',
+                            type: worker.type || 'Regular',
+                            agency: worker.agency || '',
+                            date: todayStr,
+                            shiftNo: shiftContext.shiftNo,
+                            shiftKey: shiftContext.key,
+                            inTime: currentTime,
+                            outDate: '',
+                            outTime: '',
+                            totalMinutes: 0,
+                            otMinutes: 0,
+                            lastScanAt: now,
+                            loggedBy: currentUser ? currentUser.name : 'System',
+                            status: 'IN'
+                        };
+                        logs.unshift(newLog);
+                        transaction.set(attendanceRef, { data: logs });
+                        return { success: 'IN', log: newLog };
+                    }
+
+                    const log = logs[shiftLogIndex];
                     log.outDate = todayStr;
                     log.outTime = currentTime;
+                    log.lastScanAt = now;
                     log.status = 'OUT';
                     calculateLogHours(log);
-                    showAlert(`🚪 OUT Punch logged for <strong>${escapeHtml(worker.name)}</strong> at ${currentTime} (Time: ${formatMinutesToHHMM(log.totalMinutes)})${lockerTag}`, 'purple');
-                } else {
-                    log.outDate = todayStr;
-                    log.outTime = currentTime;
-                    calculateLogHours(log);
-                    showAlert(`🔄 OUT Time updated for <strong>${escapeHtml(worker.name)}</strong> to ${currentTime}${lockerTag}`, 'info');
-                }
-            }
+                    transaction.set(attendanceRef, { data: logs });
+                    return { success: 'OUT', log };
+                });
 
-            saveToCloud();
-            renderDailyTable();
-            if (!document.getElementById('tabHistoryView').classList.contains('hidden')) {
-                renderHistoryTable();
+                if (result.blocked) {
+                    triggerScanFeedback(true);
+                    if (result.blocked === 'cooldown') {
+                        const remainingSecs = Math.ceil(result.remainingMs / 1000);
+                        const remainingMins = Math.ceil(remainingSecs / 60);
+                        showToast(`Duplicate scan blocked. Wait ${remainingMins} minute(s).`, '⚠️');
+                        showAlert(`⚠️ <strong>Scan blocked:</strong> This worker was punched on another device or this device recently. Please wait approximately <strong>${remainingMins} minute(s)</strong> before scanning again. The 5-minute rule applies to all devices.`, 'warning');
+                    } else if (result.blocked === 'previous-open') {
+                        const oldLog = result.log;
+                        calculateLogHours(oldLog);
+                        showToast(`Scan blocked: Worker has not punched out since ${oldLog.date}!`, '⚠️');
+                        showAlert(`🛑 <strong>Scan Blocked:</strong> ${escapeHtml(worker.name)} (${escapeHtml(cleanId)}) punched in on <strong>${escapeHtml(oldLog.date)} at ${escapeHtml(oldLog.inTime)}</strong> and has not punched out yet. Please punch out the earlier log first.`, 'warning');
+                    } else {
+                        const completedLog = result.log;
+                        showToast('Worker has already completed attendance for this shift.', '⚠️');
+                        showAlert(`🛑 <strong>Shift punch already completed:</strong> ${escapeHtml(worker.name)} has punched IN at ${escapeHtml(completedLog.inTime)} and OUT at ${escapeHtml(completedLog.outTime)} in this shift. Another IN is not allowed until the next shift.`, 'warning');
+                    }
+                    return;
+                }
+
+                triggerScanFeedback(false);
+                // Refresh local state immediately; the Firestore listener also updates
+                // other connected devices with this committed attendance record.
+                const latestSnap = await attendanceRef.get();
+                if (latestSnap.exists && latestSnap.data() && Array.isArray(latestSnap.data().data)) {
+                    attendanceLogs = latestSnap.data().data;
+                    setSyncedStateValue('attendanceLogs', attendanceLogs);
+                }
+                const assignedLocker = getLockerById(worker.lockerId);
+                const lockerTag = assignedLocker ? ` • <span class="bg-indigo-700 text-white px-1.5 py-0.5 rounded font-mono">🔐 Locker: ${escapeHtml(assignedLocker.no)}</span>` : '';
+                if (result.success === 'IN') {
+                    showAlert(`✅ IN Punch logged for <strong>${escapeHtml(worker.name)}</strong> at ${currentTime}${lockerTag}`, 'success');
+                } else {
+                    showAlert(`🚪 OUT Punch logged for <strong>${escapeHtml(worker.name)}</strong> at ${currentTime} (Time: ${formatMinutesToHHMM(result.log.totalMinutes)})${lockerTag}`, 'purple');
+                }
+                renderDailyTable();
+                if (!document.getElementById('tabHistoryView').classList.contains('hidden')) renderHistoryTable();
+            } catch (err) {
+                console.error('Attendance punch transaction failed:', err);
+                triggerScanFeedback(true);
+                showToast('Punch was not confirmed by the cloud. Check connection and scan again.', '⚠️');
+                showAlert('⚠️ <strong>Attendance not confirmed:</strong> Cloud sync failed while validating this punch. Please check the connection before trying again.', 'warning');
             }
         }
 
@@ -2911,11 +2949,26 @@
                 html5QrcodeScanner = new Html5Qrcode('reader', { verbose: false });
                 await html5QrcodeScanner.start(
                     { facingMode: 'environment' },
-                    { fps: 12, qrbox: (viewWidth, viewHeight) => ({
-                        width: Math.max(180, Math.min(320, Math.floor(viewWidth * 0.85))),
-                        height: Math.max(110, Math.min(220, Math.floor(viewHeight * 0.45)))
+                    { fps: 15, qrbox: (viewWidth, viewHeight) => ({
+                        // A larger scan window makes badge positioning easier on mobile.
+                        width: Math.max(220, Math.min(380, Math.floor(viewWidth * 0.88))),
+                        height: Math.max(140, Math.min(280, Math.floor(viewHeight * 0.60)))
                     }), aspectRatio: 1.5, disableFlip: false },
-                    decodedText => processBarcodeScan(decodedText),
+                    decodedText => {
+                        const code = String(decodedText || '').trim();
+                        if (!code) return;
+                        const now = Date.now();
+                        const previous = recentCameraDecodeTimes.get(code) || 0;
+                        if (now - previous < CAMERA_DECODE_GUARD_MS) return;
+                        recentCameraDecodeTimes.set(code, now);
+                        // Keep this short-lived map bounded during long-running shifts.
+                        if (recentCameraDecodeTimes.size > 100) {
+                            for (const [key, time] of recentCameraDecodeTimes) {
+                                if (now - time > 10000) recentCameraDecodeTimes.delete(key);
+                            }
+                        }
+                        processBarcodeScan(code);
+                    },
                     () => {}
                 );
                 isScannerRunning = true;
