@@ -48,6 +48,11 @@
         .no-scrollbar::-webkit-scrollbar { display: none; }
         .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
 
+        /* Compact camera scanner preview */
+        .scanner-preview { width: 100%; max-width: 320px; min-height: 0 !important; height: 180px; margin-left: auto; margin-right: auto; background: #0f172a; }
+        .scanner-preview #reader__scan_region { min-height: 0 !important; height: 170px !important; }
+        .scanner-preview video { width: 100% !important; height: 170px !important; max-height: 170px !important; object-fit: cover !important; }
+        .scanner-preview #reader__dashboard { display: none !important; }
         /* Responsive layout safeguards for phones and tablets */
         *, *::before, *::after { box-sizing: border-box; }
         html, body { width: 100%; max-width: 100%; overflow-x: hidden; }
@@ -102,9 +107,10 @@
             #loginModal, #confirmModal { padding: 10px; align-items: flex-start; overflow-y: auto; }
             #loginModal > div, #confirmModal > div { margin: auto 0; max-height: calc(100dvh - 20px); overflow-y: auto; }
             .grid.grid-cols-2 { min-width: 0; }
-            #reader { width: 100% !important; min-height: 220px !important; }
-            #reader video { width: 100% !important; height: auto !important; object-fit: cover !important; border-radius: 8px; }
-            #reader__scan_region { min-height: 190px; }
+            #reader { width: 100% !important; min-height: 0 !important; max-height: 190px; }
+            #reader video { width: 100% !important; height: 170px !important; max-height: 170px !important; object-fit: cover !important; border-radius: 8px; }
+            #reader__scan_region { min-height: 0 !important; height: 170px !important; }
+            #reader__dashboard_section_csr { display: none !important; }
             #reader__dashboard_section_csr button { min-height: 40px; }
             #barcodeInput { font-size: 16px; }
             input, select, textarea { font-size: 16px; }
@@ -508,7 +514,7 @@
                         <button id="toggleCameraBtn" onclick="toggleCameraScanner()" class="w-full bg-slate-700 hover:bg-slate-800 text-white font-medium py-1.5 rounded-md transition text-xs flex items-center justify-center gap-1.5 active:scale-[0.98]">
                             <span>📹</span> Start / Stop Camera Scanner
                         </button>
-                        <div id="reader" class="mt-2 overflow-hidden rounded-lg border border-gray-300 hidden min-h-[250px]"></div>
+                        <div id="reader" class="mt-2 overflow-hidden rounded-lg border border-gray-300 hidden scanner-preview"></div>
                     </div>
                 </div>
 
@@ -1148,7 +1154,7 @@
         let isScannerRunning = false;
         // Prevent the camera decoder from processing the same badge on every video frame.
         const recentCameraDecodeTimes = new Map();
-        const CAMERA_DECODE_GUARD_MS = 1400;
+        const CAMERA_DECODE_GUARD_MS = 1800;
         let selectedWorkerForMod = null;
         let selectedWorkerForEdit = null;
 
@@ -2946,14 +2952,18 @@
             readerEl.innerHTML = '';
             button.textContent = 'Starting camera…';
             try {
-                html5QrcodeScanner = new Html5Qrcode('reader', { verbose: false });
+                html5QrcodeScanner = new Html5Qrcode('reader', {
+                    verbose: false,
+                    formatsToSupport: [Html5QrcodeSupportedFormats.CODE_128],
+                    experimentalFeatures: { useBarCodeDetectorIfSupported: true }
+                });
                 await html5QrcodeScanner.start(
                     { facingMode: 'environment' },
-                    { fps: 15, qrbox: (viewWidth, viewHeight) => ({
-                        // A larger scan window makes badge positioning easier on mobile.
-                        width: Math.max(220, Math.min(380, Math.floor(viewWidth * 0.88))),
-                        height: Math.max(140, Math.min(280, Math.floor(viewHeight * 0.60)))
-                    }), aspectRatio: 1.5, disableFlip: false },
+                    { fps: 20, qrbox: (viewWidth, viewHeight) => ({
+                        // Wide, short scan area matches the CODE128 worker badge.
+                        width: Math.max(180, Math.min(280, Math.floor(viewWidth * 0.82))),
+                        height: Math.max(70, Math.min(105, Math.floor(viewHeight * 0.55)))
+                    }), aspectRatio: 1.8, disableFlip: true },
                     decodedText => {
                         const code = String(decodedText || '').trim();
                         if (!code) return;
